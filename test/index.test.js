@@ -879,7 +879,7 @@ test('Should not re-execute onSend hooks on non-Error 500 or thrown onTimeout/on
   await sleep(120)
 
   let onCircuitOpenCalls = 0
-  let halfOpenHandlerCalls = 0
+  let handlerCalls = 0
   const openApp = Fastify()
   await openApp.register(circuitBreaker, {
     threshold: 1,
@@ -893,7 +893,7 @@ test('Should not re-execute onSend hooks on non-Error 500 or thrown onTimeout/on
   })
 
   openApp.get('/', { preHandler: openApp.circuitBreaker() }, async (_req, reply) => {
-    halfOpenHandlerCalls++
+    handlerCalls++
     await sleep(40)
     return reply.code(500).send({ ok: false })
   })
@@ -908,12 +908,12 @@ test('Should not re-execute onSend hooks on non-Error 500 or thrown onTimeout/on
     openApp.inject('/'),
     openApp.inject('/')
   ])
-  t.assert.strictEqual(halfOpenHandlerCalls, 2)
+  t.assert.strictEqual(handlerCalls, 2)
 
   await sleep(100)
 })
 
-test('Should not start duplicate reset timers when concurrent requests exceed threshold', async t => {
+test('Should guard against duplicate reset timer execution when concurrent requests timeout', async t => {
   t.plan(4)
 
   const fastify = Fastify()
