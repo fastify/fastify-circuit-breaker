@@ -107,7 +107,9 @@ fastify.register(require('@fastify/circuit-breaker'), {
 ```
 
 ## Caveats
-Since it is not possible to apply the classic timeout feature of the pattern, in this case the timeout will measure the time that the route takes to execute and **once the route has finished** if the time taken is higher than the timeout it will return an error, even if the route has produced a successful response.
+Since it is not possible to apply the classic timeout feature of the pattern to vanilla promises, in this case the timeout will measure the time that the route takes to execute and **once the route has finished** if the time taken is higher than the timeout it will return an error, even if the route has produced a successful response.
+
+However, if the route handler returns a promise with a `.cancel()` method (such as [`p-cancelable`](https://github.com/sindresorhus/p-cancelable)), the circuit breaker will call `.cancel()` when the timeout threshold is reached and fail fast without having to wait for the handler to finish.
 
 If you need a classic circuit breaker to wrap around an API call consider using [`easy-breaker`](https://github.com/delvedor/easy-breaker).
 
