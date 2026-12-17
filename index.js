@@ -24,10 +24,55 @@ function fastifyCircuitBreaker (fastify, opts, next) {
   fastify.decorateRequest('_cbTime', 0)
   fastify.decorateRequest('_cbIsOpen', false)
   fastify.decorateRequest('_cbRouteId', 0)
+  fastify.decorateRequest('_cbTimedOut', false)
   fastify.decorate('circuitBreaker', circuitBreaker)
   fastify.addHook('onSend', onSend)
+  fastify.addHook('onRoute', onRoute)
 
   next()
+
+  function onRoute (routeOptions) {
+    const originalHandler = routeOptions.handler
+    function wrappedHandler (req, reply) {
+      const result = originalHandler.call(this, req, reply)
+      if (
+        req._cbRouteId === 0 ||
+        !result ||
+        typeof result.then !== 'function' ||
+        typeof result.cancel !== 'function'
+      ) {
+        return result
+      }
+
+      const route = cache.get(req._cbRouteId)
+      const elapsed = getTime() - req._cbTime
+      const timeoutMs = Math.max(0, route.timeout - elapsed)
+
+      let timer
+      return new Promise((resolve, reject) => {
+        timer = setTimeout(() => {
+          req._cbTimedOut = true
+          try {
+            result.cancel()
+          } catch {}
+          reject(new TimeoutError())
+        }, timeoutMs)
+
+        result.then(
+          res => {
+            clearTimeout(timer)
+            resolve(res)
+          },
+          err => {
+            clearTimeout(timer)
+            reject(err)
+          }
+        )
+      })
+    }
+
+    routeOptions.handler = wrappedHandler
+  }
 
   function circuitBreaker (opts) {
     opts = opts || {}
@@ -78,7 +123,7 @@ function fastifyCircuitBreaker (fastify, opts, next) {
     const route = cache.get(req._cbRouteId)
     route.currentlyRunningRequest--
 
-    if (getTime() - req._cbTime > route.timeout) {
+    if (req._cbTimedOut === true || getTime() - req._cbTime > route.timeout) {
       route.failures++
       if (route.failures >= route.threshold) {
         route.status = OPEN

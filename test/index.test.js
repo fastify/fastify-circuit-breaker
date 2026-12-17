@@ -4,6 +4,7 @@ const { test } = require('node:test')
 const Fastify = require('fastify')
 const circuitBreaker = require('..')
 const { setTimeout: sleep } = require('timers/promises')
+const PCancelable = require('p-cancelable')
 
 const opts = {
   schema: {
@@ -773,4 +774,205 @@ test('Should throw error on route status half open and circuit open', async t =>
   }, 1000)
 
   await sleep(1200)
+})
+
+test('Vanilla promise still waits on timeout', async t => {
+  t.plan(4)
+
+  const fastify = Fastify()
+  fastify.register(circuitBreaker, {
+    timeout: 50
+  })
+
+  fastify.after(() => {
+    fastify.get('/', { preHandler: fastify.circuitBreaker() }, async () => {
+      await sleep(150)
+      return { hello: 'world' }
+    })
+  })
+
+  const start = Date.now()
+  const res = await fastify.inject('/')
+  const elapsed = Date.now() - start
+
+  t.assert.ok(res)
+  t.assert.strictEqual(res.statusCode, 503)
+  t.assert.strictEqual(JSON.parse(res.payload).code, 'FST_ERR_CIRCUIT_BREAKER_TIMEOUT')
+  t.assert.ok(elapsed >= 140)
+})
+
+test('A promise with .cancel is cancelled on timeout and returns timeout error without waiting', async t => {
+  t.plan(5)
+
+  const fastify = Fastify()
+  fastify.register(circuitBreaker, {
+    timeout: 50
+  })
+
+  let wasCancelled = false
+  fastify.after(() => {
+    fastify.get('/', { preHandler: fastify.circuitBreaker() }, () => {
+      return new PCancelable((resolve, reject, onCancel) => {
+        const timer = setTimeout(() => resolve({ hello: 'world' }), 300)
+        onCancel(() => {
+          clearTimeout(timer)
+          wasCancelled = true
+        })
+      })
+    })
+  })
+
+  const start = Date.now()
+  const res = await fastify.inject('/')
+  const elapsed = Date.now() - start
+
+  t.assert.ok(res)
+  t.assert.strictEqual(res.statusCode, 503)
+  t.assert.strictEqual(JSON.parse(res.payload).code, 'FST_ERR_CIRCUIT_BREAKER_TIMEOUT')
+  t.assert.strictEqual(wasCancelled, true)
+  t.assert.ok(elapsed < 250)
+})
+
+test('A promise with .cancel that resolves before timeout returns successful response', async t => {
+  t.plan(4)
+
+  const fastify = Fastify()
+  fastify.register(circuitBreaker, {
+    timeout: 100
+  })
+
+  let wasCancelled = false
+  fastify.after(() => {
+    fastify.get('/', { preHandler: fastify.circuitBreaker() }, () => {
+      return new PCancelable((resolve, reject, onCancel) => {
+        const timer = setTimeout(() => resolve({ hello: 'world' }), 20)
+        onCancel(() => {
+          clearTimeout(timer)
+          wasCancelled = true
+        })
+      })
+    })
+  })
+
+  const res = await fastify.inject('/')
+
+  t.assert.ok(res)
+  t.assert.strictEqual(res.statusCode, 200)
+  t.assert.deepStrictEqual(JSON.parse(res.payload), { hello: 'world' })
+  t.assert.strictEqual(wasCancelled, false)
+})
+
+test('A promise with .cancel that rejects before timeout returns error', async t => {
+  t.plan(3)
+
+  const fastify = Fastify()
+  fastify.register(circuitBreaker, {
+    timeout: 100
+  })
+
+  fastify.after(() => {
+    fastify.get('/', { preHandler: fastify.circuitBreaker() }, () => {
+      return new PCancelable((resolve, reject) => {
+        setTimeout(() => reject(new Error('early kaboom')), 20)
+      })
+    })
+  })
+
+  const res = await fastify.inject('/')
+
+  t.assert.ok(res)
+  t.assert.strictEqual(res.statusCode, 500)
+  t.assert.strictEqual(JSON.parse(res.payload).message, 'early kaboom')
+})
+
+test('A promise with .cancel where cancel() throws does not crash and returns timeout error', async t => {
+  t.plan(3)
+
+  const fastify = Fastify()
+  fastify.register(circuitBreaker, {
+    timeout: 50
+  })
+
+  fastify.after(() => {
+    fastify.get('/', { preHandler: fastify.circuitBreaker() }, () => {
+      let timer
+      const p = new Promise(resolve => {
+        timer = setTimeout(() => resolve({ hello: 'world' }), 300)
+      })
+      p.cancel = () => {
+        clearTimeout(timer)
+        throw new Error('cancel failed')
+      }
+      return p
+    })
+  })
+
+  const res = await fastify.inject('/')
+
+  t.assert.ok(res)
+  t.assert.strictEqual(res.statusCode, 503)
+  t.assert.strictEqual(JSON.parse(res.payload).code, 'FST_ERR_CIRCUIT_BREAKER_TIMEOUT')
+})
+
+test('A promise with .cancel triggers onTimeout callback on timeout', async t => {
+  t.plan(3)
+
+  const fastify = Fastify()
+  fastify.register(circuitBreaker, {
+    timeout: 50,
+    onTimeout: (_req, reply) => {
+      reply.statusCode = 504
+      return 'timed out cancelable'
+    }
+  })
+
+  fastify.after(() => {
+    fastify.get('/', { preHandler: fastify.circuitBreaker() }, () => {
+      return new PCancelable((resolve, _reject, onCancel) => {
+        const timer = setTimeout(() => resolve({ hello: 'world' }), 300)
+        onCancel(() => clearTimeout(timer))
+      })
+    })
+  })
+
+  const res = await fastify.inject('/')
+
+  t.assert.ok(res)
+  t.assert.strictEqual(res.statusCode, 504)
+  t.assert.strictEqual(res.payload, 'timed out cancelable')
+})
+
+test('Circuit state and currentlyRunningRequest stay correct with cancelable promises', async t => {
+  t.plan(8)
+
+  const fastify = Fastify()
+  fastify.register(circuitBreaker, {
+    threshold: 2,
+    timeout: 50,
+    resetTimeout: 1000
+  })
+
+  fastify.after(() => {
+    fastify.get('/', { preHandler: fastify.circuitBreaker() }, () => {
+      return new PCancelable((resolve, _reject, onCancel) => {
+        const timer = setTimeout(() => resolve({ hello: 'world' }), 300)
+        onCancel(() => clearTimeout(timer))
+      })
+    })
+  })
+
+  let res = await fastify.inject('/')
+  t.assert.ok(res)
+  t.assert.strictEqual(res.statusCode, 503)
+  t.assert.strictEqual(JSON.parse(res.payload).code, 'FST_ERR_CIRCUIT_BREAKER_TIMEOUT')
+
+  res = await fastify.inject('/')
+  t.assert.ok(res)
+  t.assert.strictEqual(res.statusCode, 503)
+  t.assert.strictEqual(JSON.parse(res.payload).code, 'FST_ERR_CIRCUIT_BREAKER_TIMEOUT')
+
+  // Circuit should now be open
+  res = await fastify.inject('/')
+  t.assert.strictEqual(res.statusCode, 503)
+  t.assert.strictEqual(JSON.parse(res.payload).code, 'FST_ERR_CIRCUIT_BREAKER_OPEN')
 })
