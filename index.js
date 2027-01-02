@@ -24,6 +24,7 @@ function fastifyCircuitBreaker (fastify, opts, next) {
   fastify.decorateRequest('_cbTime', 0)
   fastify.decorateRequest('_cbIsOpen', false)
   fastify.decorateRequest('_cbRouteId', 0)
+  fastify.decorateRequest('_cbHandled', false)
   fastify.decorate('circuitBreaker', circuitBreaker)
   fastify.addHook('onSend', onSend)
 
@@ -72,9 +73,10 @@ function fastifyCircuitBreaker (fastify, opts, next) {
   }
 
   async function onSend (req, reply, _payload) {
-    if (req._cbRouteId === 0 || req._cbIsOpen === true) {
+    if (req._cbRouteId === 0 || req._cbIsOpen === true || req._cbHandled === true) {
       return
     }
+    req._cbHandled = true
     const route = cache.get(req._cbRouteId)
     route.currentlyRunningRequest--
 
